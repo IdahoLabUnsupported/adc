@@ -17,15 +17,14 @@ authors = [
 dependencies = [
   "numpy>=2.0",
   "scipy>=1.12",
-  "pandas>=2.1",
-  "PyYAML>=6.0"
+  "pandas>=2.1"
 ]
 
 [project.optional-dependencies]
 # adc_compare_plot() (matplotlib); threadpoolctl pins BLAS to one thread while adc_compare() times fits.
 plot = ["matplotlib>=3.8", "threadpoolctl>=3.1"]
 dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6", "mypy>=1.10", "jsonschema>=4", "matplotlib>=3.8", "statsmodels>=0.14"]
-all = ["scikit-learn>=1.4", "optuna>=3.6", "matplotlib>=3.8", "threadpoolctl>=3.1", "pytest>=8", "pytest-cov>=5", "ruff>=0.6", "mypy>=1.10", "jsonschema>=4", "statsmodels>=0.14"]
+all = ["scikit-learn>=1.4", "optuna>=3.6", "matplotlib>=3.8", "threadpoolctl>=3.1", "pytest>=8", "pytest-cov>=5", "ruff>=0.6", "mypy>=1.10", "statsmodels>=0.14"]
 
 
 [tool.setuptools]
