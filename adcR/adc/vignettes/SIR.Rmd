@@ -1,0 +1,704 @@
+---
+title: "SIR epidemic waves: fitting ADC terms to SIR model output"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{SIR epidemic waves: fitting ADC terms to SIR model output}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+have_pkgs <- requireNamespace("deSolve", quietly = TRUE) &&
+  requireNamespace("mgcv", quietly = TRUE) &&
+  requireNamespace("ggplot2", quietly = TRUE)
+
+# The single example is quick. The study over many SIR instances fits dozens of
+# models, so it is skipped on CRAN.
+run_study <- have_pkgs && identical(Sys.getenv("NOT_CRAN"), "true")
+
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  fig.width = 8,
+  fig.align = "center",
+  eval = have_pkgs
+)
+```
+
+```{r libraries}
+library(adc)
+library(ggplot2)
+```
+
+```{r note, eval = !have_pkgs, echo = FALSE, results = "asis"}
+cat("> **Note:** the code in this vignette is shown but not run because the",
+    "suggested packages `deSolve`, `mgcv` and `ggplot2` are not all installed.")
+```
+
+## Purpose
+
+This vignette fits ADC to the number of infected people over time in the
+classic SIR (Susceptible-Infected-Recovered) epidemic model. There is no
+external data: the signal is the numerical solution of the model's differential
+equations, so there is no noise and the truth is known exactly. Any error in the
+fit is the error of representing an SIR wave with one ADC term, not measurement
+error.
+
+ADC has two families of terms. The `adc` family (the default) uses a lognormal
+accumulation, and the `emg` family uses a normal accumulation. Both multiply the
+accumulation by an exponential decay. The `adc` family is used for the main fits
+here, and the `emg` family is fit alongside it so that the two can be compared.
+
+There are two parts.
+
+1. **One epidemic.** A single SIR wave is fit with one `adc` term and one `emg`
+   term, and compared with a smoothing spline, a GAM, and a Fourier regression,
+   as in the other vignettes. As there, this is not a fair test of those
+   methods, which are built to follow long series with arbitrary shape and have
+   no reason to prefer a single hump.
+2. **Many epidemics.** The real question is whether one ADC term describes SIR
+   waves in general, so both families are fit over a grid of SIR parameters. The
+   results are examined for how the quality of the fit changes with the model
+   parameters, for how the two families compare, and for how the fitted rates
+   relate to the SIR parameters.
+
+Fit times are not the subject of this vignette. The comparison in part 1 is
+timed with a single fit of each method.
+
+The `deSolve`, `mgcv` and `ggplot2` packages are suggested dependencies of `adc`
+and are needed to run this vignette.
+
+## The SIR model
+
+The model tracks the fractions of a population that are susceptible (`S`),
+infected (`I`), and recovered (`R`):
+
+* `dS/dt = -beta * S * I / N`
+* `dI/dt = beta * S * I / N - gamma * I`
+* `dR/dt = gamma * I`
+
+where `beta` is the transmission rate, `gamma` is the recovery rate, and `N` is
+the total population. The basic reproduction number is `R0 = beta / gamma`. The
+signal that is fit is the infected fraction `I(t)`. Time is in days, and each
+epidemic starts with 0.1% of the population infected.
+
+```{r sir-model}
+sir_model <- function(time, state, parameters) {
+  with(as.list(c(state, parameters)), {
+    N <- S + I + R   # total population
+    dS <- -beta * S * I / N
+    dI <- beta * S * I / N - gamma * I
+    dR <- gamma * I
+    list(c(dS, dI, dR))
+  })
+}
+
+init <- c(S = 0.999, I = 0.001, R = 0)
+times <- seq(0, 160, by = 1)
+
+simulate_sir <- function(beta, gamma, t = times) {
+  out <- deSolve::ode(y = init, times = t, func = sir_model,
+                      parms = c(beta = beta, gamma = gamma))
+  out[, "I"]
+}
+```
+
+## Part 1: one epidemic
+
+The example has `beta = 0.8` and `gamma = 0.2`, so `R0 = 4`.
+
+```{r simulate}
+beta <- 0.8
+gamma <- 0.2
+y <- simulate_sir(beta, gamma)
+x <- times
+```
+
+### Fitting one ADC term, and one EMG term
+
+One term of each family is fit, with starting values taken from the observed
+peak. `adc()` rescales the data internally and returns the fit in the units of
+`x` and `y`, so all parameters below are in days. An `adc` term has four
+nonlinear parameters (`start`, `median_lag`, `sdlog` and `decay_rate`) and an
+`emg` term has three (`xmedian`, `sd` and `decay_rate`). Each has one linear
+weight.
+
+```{r fit-adc}
+fit <- adc(x, y, n_terms = 1)                       # family = "adc"
+fit_emg <- adc(x, y, n_terms = 1, family = "emg")
+
+fit$coefficients
+fit_emg$coefficients
+```
+
+```{r family-metrics}
+family_metrics <- function(fit, family) {
+  m <- adc_metrics(y, fit$fitted.values, edf = fit$edf)
+  data.frame(family = family, edf = m$edf, rmse = m$rmse,
+             rel_error = m$rel_error, ccc = m$ccc, aic = m$aic)
+}
+families <- rbind(family_metrics(fit, "adc"), family_metrics(fit_emg, "emg"))
+families[-1] <- signif(families[-1], 3)
+families
+```
+
+```{r plot-single, fig.height = 4}
+df_single <- data.frame(day = x, SIR = y, adc = fit$fitted.values,
+                        emg = fit_emg$fitted.values)
+family_colors <- c(adc = "#D55E00", emg = "#0072B2")
+family_types <- c(adc = "solid", emg = "dashed")
+
+ggplot(df_single, aes(x = day)) +
+  geom_line(aes(y = SIR), color = "grey65", linewidth = 2) +
+  geom_line(aes(y = adc, color = "adc", linetype = "adc"), linewidth = 0.9) +
+  geom_line(aes(y = emg, color = "emg", linetype = "emg"), linewidth = 0.9) +
+  scale_color_manual(name = "Family", values = family_colors) +
+  scale_linetype_manual(name = "Family", values = family_types) +
+  labs(x = "Day", y = "Infected fraction, I(t)") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "top")
+```
+
+The grey curve is the SIR solution. The residuals show where each family departs
+from the wave:
+
+```{r plot-residuals, fig.height = 3.5}
+df_resid <- data.frame(
+  day = rep(x, 2),
+  residual = c(y - fit$fitted.values, y - fit_emg$fitted.values),
+  family = rep(c("adc", "emg"), each = length(x))
+)
+ggplot(df_resid, aes(x = day, y = residual, color = family,
+                     linetype = family)) +
+  geom_hline(yintercept = 0, color = "grey60", linewidth = 0.3) +
+  geom_line(linewidth = 0.7) +
+  scale_color_manual(name = "Family", values = family_colors) +
+  scale_linetype_manual(name = "Family", values = family_types) +
+  labs(x = "Day", y = "Residual (observed - fitted)") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "top")
+```
+
+### Reading the fitted parameters
+
+In both families the accumulation reaches half its height at `xmedian` (for the
+`adc` family this is `start + median_lag`), and `decay_rate` is the rate of the
+exponential decline after the peak. The width of the rise is `sdlog * median_lag`
+for the `adc` family and `sd` for the `emg` family, and the rise rate is the
+reciprocal of that width. The linear weight, `linear_scale`, is the area of the
+term over the grid, which here is the total number of person-days infected, as a
+fraction of the population.
+
+```{r single-rates}
+rate_summary <- function(fit, family) {
+  co <- fit$coefficients[1, ]
+  width <- if (family == "adc") co$sdlog * co$median_lag else co$sd
+  data.frame(
+    family = family,
+    xmedian = co$xmedian,                  # days
+    rise_width = width,                    # days
+    rise_rate = 1 / width,                 # per day
+    decay_rate = co$decay_rate,            # per day
+    rise_over_decay = (1 / width) / co$decay_rate,
+    area = co$linear_scale                 # person-days per person
+  )
+}
+single_rates <- rbind(rate_summary(fit, "adc"), rate_summary(fit_emg, "emg"))
+single_rates[-1] <- signif(single_rates[-1], 3)
+single_rates
+```
+
+The ratio `rise_over_decay` is dimensionless: it compares how quickly the number
+of infected builds up with how quickly it declines. In the `adc` family the
+position of the start of the accumulation, `start`, can lie before the first
+observation, because the epidemic is already under way at day 0. The median
+`xmedian` and the rise width are better determined than `start` and
+`median_lag` taken separately.
+
+### A link to the SIR parameters
+
+In the SIR model the number of infected falls at the end of the epidemic, once
+nearly everyone who will be infected has been, as an exponential,
+`I(t)` proportional to `exp(-lambda * t)`, with
+
+`lambda = gamma * (1 - R0 * S_inf)`
+
+where `S_inf` is the fraction of the population still susceptible when the
+epidemic is over. It solves the final-size equation
+`S_inf = S(0) * exp(-R0 * (1 - S_inf))`. The `decay_rate` of an ADC term is the
+rate of the exponential decline after the peak, so it is expected to be close to
+`lambda` when that part of the wave is observed. The check below compares them
+for both families.
+
+```{r tail-rate}
+final_susceptible <- function(R0, S0 = init[["S"]]) {
+  uniroot(function(s) s - S0 * exp(-R0 * (1 - s)),
+          interval = c(1e-12, S0 - 1e-9))$root
+}
+tail_rate <- function(R0, gamma) gamma * (1 - R0 * final_susceptible(R0))
+
+data.frame(
+  quantity = c("SIR tail rate, gamma * (1 - R0 * S_inf)",
+               "decay_rate, adc family", "decay_rate, emg family"),
+  per_day = signif(c(tail_rate(beta / gamma, gamma),
+                     fit$coefficients$decay_rate,
+                     fit_emg$coefficients$decay_rate), 3)
+)
+```
+
+### Spline, GAM and Fourier regression
+
+`adc_compare()` fits the three flexible methods to the same wave and reports the
+same metrics, using the `adc` fit that was already made. Each method is timed
+with a single fit (`reps = 1`), because timing is not the question here. There
+are two comparisons: each method at its own selected complexity, and each forced
+to the effective degrees of freedom of the `adc` fit. The `emg` fit is added to
+both tables with its own complexity. The `scasm()` fit is left out.
+
+```{r compare}
+cmp <- adc_compare(
+  x, y,
+  adc_fit = fit,
+  methods = c("spline", "gam", "fft"),
+  reps = 1, slow_reps = 1
+)
+
+tab_cols <- c("method", "edf", "rmse", "rel_error", "ccc", "aic")
+emg_row <- {
+  m <- adc_metrics(y, fit_emg$fitted.values, edf = fit_emg$edf)
+  data.frame(method = "EMG", edf = m$edf, rmse = m$rmse,
+             rel_error = m$rel_error, ccc = m$ccc, aic = m$aic)
+}
+format_tab <- function(tab) {
+  tab <- rbind(tab[tab_cols], emg_row)
+  tab <- tab[match(c("ADC", "EMG", "Spline", "GAM", "FFT"), tab$method), ]
+  tab[-1] <- signif(tab[-1], 3)
+  rownames(tab) <- NULL
+  tab
+}
+```
+
+In the tables, `ADC` is the `adc` family and `EMG` is the `emg` family.
+
+```{r selected}
+format_tab(cmp$selected)
+```
+
+Fourier basis size selected by GCV:
+`r if (have_pkgs) cmp$settings$fourier_basis else "NA"` (grid limit
+`r if (have_pkgs) cmp$settings$fourier_max else "NA"`). GAM basis dimension:
+`r if (have_pkgs) cmp$settings$k_basis else "NA"`.
+
+```{r matched}
+format_tab(cmp$matched)
+```
+
+The `edf` column shows the complexity each method actually achieved. The `EMG`
+row is the same in both tables, because it has a fixed number of parameters.
+
+The infected fraction cannot be negative. The flexible methods are not
+restricted, so the minimum fitted value is shown for each method:
+
+```{r min-fitted}
+signif(rbind(selected = sapply(cmp$fitted$selected, min),
+             matched = sapply(cmp$fitted$matched, min)), 3)
+```
+
+```{r plot-compare, fig.height = 8}
+adc_compare_plot(cmp, "fit")
+```
+
+## Part 2: many epidemics
+
+The SIR curve is rescaled in time by `gamma`: written in terms of `gamma * t`, a
+wave depends on `R0` alone (with the same initial infection). A fit of the wave
+should therefore change only with `R0`, apart from how much of the wave fits
+inside the 160 days that are observed. The study uses every combination of five
+values of `R0` and five values of `gamma`, so the effect of each can be seen
+separately. The grid is fixed (no random draws), so the results are the same
+every time.
+
+```{r scenarios}
+R0_grid <- c(1.5, 2, 3, 4, 6)
+gamma_grid <- c(0.1, 0.15, 0.2, 0.3, 0.4)
+scenarios <- expand.grid(R0 = R0_grid, gamma = gamma_grid)
+nrow(scenarios)
+```
+
+Each scenario is simulated and fit with one term of each family. A scenario for
+which a fit fails is kept with missing values, and the number of failures is
+reported. The column `tail_observed` marks waves for which the infected fraction
+has fallen to a quarter of its peak by day 160. For the others the decline is
+only partly observed.
+
+```{r study, eval = run_study}
+fit_scenario <- function(R0, gamma, t = times) {
+  y <- simulate_sir(R0 * gamma, gamma, t)
+  base <- data.frame(
+    R0 = R0, gamma = gamma, beta = R0 * gamma,
+    step = stats::median(diff(t)),
+    peak_day = t[which.max(y)],
+    tail_observed = y[length(y)] <= 0.25 * max(y)
+  )
+
+  rows <- lapply(c("adc", "emg"), function(family) {
+    fit <- tryCatch(adc(t, y, n_terms = 1, family = family),
+                    error = function(e) NULL)
+    ok <- !is.null(fit)
+    m <- if (ok) adc_metrics(y, fit$fitted.values, edf = fit$edf)
+    co <- if (ok) fit$coefficients[1, ]
+    width <- if (!ok) NA_real_ else if (family == "adc") {
+      co$sdlog * co$median_lag
+    } else {
+      co$sd
+    }
+    pick <- function(v) if (ok) v else NA_real_
+    cbind(
+      family = family, base,
+      data.frame(
+        rel_error = pick(m$rel_error), ccc = pick(m$ccc), rmse = pick(m$rmse),
+        edf = pick(fit$edf), xmedian = pick(co$xmedian), rise_width = width,
+        decay_rate = pick(co$decay_rate), area = pick(co$linear_scale)
+      )
+    )
+  })
+  do.call(rbind, rows)
+}
+
+# Derived columns. A rise is "resolved" if it is at least two grid steps wide.
+add_rates <- function(d) {
+  d$rise_over_decay <- 1 / (d$rise_width * d$decay_rate)
+  d$tail_rate <- mapply(tail_rate, d$R0, d$gamma)
+  d$rise_resolved <- d$rise_width >= 2 * d$step
+  d
+}
+
+results <- add_rates(
+  do.call(rbind, Map(fit_scenario, scenarios$R0, scenarios$gamma))
+)
+
+table(family = results$family, failed = is.na(results$rel_error))
+```
+
+### How well does one term fit?
+
+Relative error, `sqrt(sum(r^2) / sum(y^2))`, for each scenario and family. An
+asterisk marks waves whose decline is only partly observed.
+
+```{r quality-plot, eval = run_study, fig.height = 4.5}
+results$label <- paste0(sprintf("%.3f", results$rel_error),
+                        ifelse(results$tail_observed, "", "*"))
+
+ggplot(results, aes(x = factor(gamma), y = factor(R0), fill = rel_error)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = label), size = 3) +
+  facet_wrap(~ family) +
+  scale_fill_gradient(name = "Relative error", low = "#F2F2F2",
+                      high = "#D55E00") +
+  labs(x = expression(paste("Recovery rate ", gamma, " (per day)")),
+       y = expression(R[0]),
+       caption = "* the decline after the peak is only partly observed") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid = element_blank(),
+        strip.text = element_text(face = "bold", hjust = 0))
+```
+
+### Comparing the two families
+
+For each scenario, the relative error of the `adc` fit against that of the `emg`
+fit. Points below the dashed line are fit better by the `adc` family and points
+above it are fit better by the `emg` family.
+
+```{r family-comparison, eval = run_study, fig.height = 4.5}
+wide <- reshape(
+  results[c("family", "R0", "gamma", "tail_observed", "rel_error")],
+  idvar = c("R0", "gamma", "tail_observed"),
+  timevar = "family", direction = "wide"
+)
+rownames(wide) <- NULL
+
+ggplot(wide, aes(x = rel_error.emg, y = rel_error.adc, color = factor(R0))) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed",
+              color = "grey50") +
+  geom_point(aes(shape = tail_observed), size = 2.4, na.rm = TRUE) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_color_brewer(palette = "Dark2", name = expression(R[0])) +
+  scale_shape_manual(name = "Decline observed",
+                     values = c("TRUE" = 16, "FALSE" = 1)) +
+  labs(x = "Relative error, emg family", y = "Relative error, adc family") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+```
+
+Summarized by `R0`, the median relative error of each family and how many of the
+scenarios each family fits better:
+
+```{r family-summary, eval = run_study}
+wide$adc_better <- wide$rel_error.adc < wide$rel_error.emg
+summary_by_R0 <- do.call(rbind, lapply(split(wide, wide$R0), function(d) {
+  data.frame(
+    R0 = d$R0[1],
+    median_error_adc = median(d$rel_error.adc, na.rm = TRUE),
+    median_error_emg = median(d$rel_error.emg, na.rm = TRUE),
+    scenarios_adc_better = sum(d$adc_better, na.rm = TRUE),
+    scenarios = sum(!is.na(d$adc_better))
+  )
+}))
+rownames(summary_by_R0) <- NULL
+summary_by_R0[2:3] <- signif(summary_by_R0[2:3], 3)
+summary_by_R0
+```
+
+### How do the fitted rates relate to the SIR parameters?
+
+Two checks use the waves whose decline is observed, for both families.
+
+First, the ADC `decay_rate` against the SIR tail rate
+`gamma * (1 - R0 * S_inf)` from above. Points on the dashed line agree.
+
+```{r decay-plot, eval = run_study, fig.height = 4.5}
+complete <- results[results$tail_observed & !is.na(results$decay_rate), ]
+
+ggplot(complete, aes(x = tail_rate, y = decay_rate, color = factor(R0))) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed",
+              color = "grey50") +
+  geom_point(size = 2.2) +
+  facet_wrap(~ family) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_color_brewer(palette = "Dark2", name = expression(R[0])) +
+  labs(x = "SIR tail rate (per day)", y = "ADC decay_rate (per day)") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        strip.text = element_text(face = "bold", hjust = 0))
+```
+
+Second, the relative rise and decay rates. Because the wave depends on `R0`
+alone after rescaling time by `gamma`, the ratio of the rise rate to the decay
+rate has no units and no dependence on `gamma`: it should depend on `R0` only. If
+it does, the points for the different `gamma` values lie on one curve.
+
+The rise rate can only be estimated if the rise is wider than the spacing of the
+observations. When a wave rises faster than the one-day sampling can follow
+(large `R0` and large `gamma`, so the peak falls within a few days), many
+different rise widths give almost the same fitted values at the observed days,
+and the fitted width, and so the ratio, is not determined by the data. A rise is
+counted as resolved here if its fitted width is at least two grid steps. The fits
+that do not meet this are listed first.
+
+```{r unresolved, eval = run_study}
+unresolved <- results[!results$rise_resolved & !is.na(results$rise_width),
+                      c("family", "R0", "gamma", "peak_day", "rel_error",
+                        "rise_width", "decay_rate", "rise_over_decay")]
+unresolved[-(1:4)] <- signif(unresolved[-(1:4)], 3)
+unresolved
+```
+
+If a rise is not resolved, sampling the same wave more finely should recover a
+width of the expected size. The unresolved scenarios are refit on a grid of a
+quarter of a day (the simulation is exact, so this adds no noise):
+
+```{r refit-fine, eval = run_study}
+fine_times <- seq(0, 160, by = 0.25)
+unresolved_scenarios <- unique(unresolved[c("R0", "gamma")])
+
+if (nrow(unresolved_scenarios) > 0) {
+  refit <- add_rates(do.call(rbind, Map(
+    function(R0, gamma) fit_scenario(R0, gamma, t = fine_times),
+    unresolved_scenarios$R0, unresolved_scenarios$gamma
+  )))
+  cols <- c("family", "R0", "gamma", "rel_error", "rise_width",
+            "rise_over_decay")
+  both <- rbind(
+    cbind(grid = "1 day", merge(unresolved_scenarios, results)[cols]),
+    cbind(grid = "0.25 day", refit[cols])
+  )
+  both <- both[order(both$family, both$R0, both$gamma, both$grid),
+               c("family", "R0", "gamma", "grid", "rel_error", "rise_width",
+                 "rise_over_decay")]
+  both[-(1:4)] <- signif(both[-(1:4)], 3)
+  rownames(both) <- NULL
+  both
+} else {
+  "All rises are resolved on the one-day grid."
+}
+```
+
+The ratio is plotted for the waves with an observed decline and a resolved rise.
+
+```{r ratio-plot, eval = run_study, fig.height = 4.5}
+resolved <- complete[complete$rise_resolved, ]
+
+ggplot(resolved, aes(x = R0, y = rise_over_decay, color = factor(gamma))) +
+  geom_point(size = 2.2) +
+  facet_wrap(~ family) +
+  scale_color_brewer(palette = "Set2",
+                     name = expression(paste(gamma, " (per day)"))) +
+  labs(x = expression(R[0]), y = "Rise rate / decay rate") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        strip.text = element_text(face = "bold", hjust = 0))
+```
+
+```{r ratio-table, eval = run_study}
+aggregate(rise_over_decay ~ family + R0, data = resolved,
+          FUN = function(v) signif(c(mean = mean(v), spread = max(v) - min(v)), 3))
+```
+
+The table gives, for each family and `R0`, the mean ratio and the spread (largest
+minus smallest) across the values of `gamma`. A small spread means the ratio is a
+function of `R0` alone. The rise rate is defined differently in the two families
+(`1 / (sdlog * median_lag)` and `1 / sd`), so the ratios are not expected to have
+the same values in the two families.
+
+### A case where the `adc` fit fails: the effect of `min_sdlog`
+
+The fastest wave in the grid, `R0 = 6` with `gamma = 0.4`, peaks within a few
+days, so the rise is narrower than the one-day sampling. The `adc` fit of that
+wave is the case that was flagged above. The width of the rise of an `adc` term
+is `sdlog * median_lag`, and by default `sdlog` may be as small as
+`min_sdlog = 0.005`. With a rise that the sampling cannot resolve, the fitted
+`sdlog` ends up close to that default bound, the rise width collapses to a small
+fraction of a day, and the rise rate (and so the ratio of rise to decay rate) is
+far too large. The fit can still match the observed values well. It is the
+fitted rate that fails.
+
+A larger `min_sdlog` stops the width from collapsing. The study below refits
+only this wave with a range of values of `min_sdlog` (the first is the default)
+and reports where the fit ends up. Two references are added: the same `adc` fit
+on a grid of a quarter of a day, where the rise is resolved, and the `emg`
+family on the one-day grid.
+
+```{r min-sdlog-study, eval = run_study}
+case <- list(R0 = 6, gamma = 0.4)
+y_case <- simulate_sir(case$R0 * case$gamma, case$gamma)
+fine_times_case <- seq(0, 160, by = 0.25)
+y_case_fine <- simulate_sir(case$R0 * case$gamma, case$gamma, fine_times_case)
+
+fit_with_bound <- function(bound, t = times, y = y_case) {
+  fit <- tryCatch(adc(t, y, n_terms = 1, min_sdlog = bound),
+                  error = function(e) NULL)
+  if (is.null(fit)) return(NULL)
+  co <- fit$coefficients[1, ]
+  m <- adc_metrics(y, fit$fitted.values, edf = fit$edf)
+  data.frame(
+    min_sdlog = bound, sdlog = co$sdlog, median_lag = co$median_lag,
+    rise_width = co$sdlog * co$median_lag, decay_rate = co$decay_rate,
+    rise_over_decay = 1 / (co$sdlog * co$median_lag * co$decay_rate),
+    rel_error = m$rel_error, at_bound = co$sdlog <= 1.01 * bound
+  )
+}
+
+min_sdlog_grid <- c(0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3)
+bound_study <- do.call(rbind, lapply(min_sdlog_grid, fit_with_bound))
+
+# References: the adc fit on the finer grid, and the emg fit on the one-day grid.
+fine_ref <- fit_with_bound(0.005, t = fine_times_case, y = y_case_fine)
+emg_case <- adc(times, y_case, n_terms = 1, family = "emg")
+references <- data.frame(
+  reference = c("adc, quarter-day grid", "emg, one-day grid"),
+  rise_width = c(fine_ref$rise_width, emg_case$coefficients$sd),
+  decay_rate = c(fine_ref$decay_rate, emg_case$coefficients$decay_rate)
+)
+references$rise_over_decay <- 1 / (references$rise_width * references$decay_rate)
+
+shown <- bound_study
+numeric_cols <- vapply(shown, is.numeric, logical(1))
+shown[numeric_cols] <- lapply(shown[numeric_cols], signif, 3)
+shown
+signif(references[-1], 3)
+```
+
+`at_bound` marks the fits whose `sdlog` is on the bound. For those the rise
+width, and so the ratio, is set by the bound that was chosen and is not
+estimated from the data.
+
+```{r min-sdlog-plot, eval = run_study, fig.height = 5}
+plot_df <- rbind(
+  data.frame(min_sdlog = bound_study$min_sdlog,
+             value = bound_study$rise_over_decay,
+             metric = "Rise rate / decay rate",
+             at_bound = bound_study$at_bound),
+  data.frame(min_sdlog = bound_study$min_sdlog,
+             value = bound_study$rel_error,
+             metric = "Relative error",
+             at_bound = bound_study$at_bound)
+)
+ref_lines <- data.frame(
+  metric = "Rise rate / decay rate",
+  value = references$rise_over_decay,
+  reference = references$reference
+)
+
+ggplot(plot_df, aes(x = min_sdlog, y = value)) +
+  geom_hline(data = ref_lines, aes(yintercept = value, linetype = reference),
+             color = "grey45") +
+  geom_line(color = "grey60") +
+  geom_point(aes(color = at_bound), size = 2.4) +
+  facet_wrap(~ metric, ncol = 1, scales = "free_y") +
+  scale_x_log10() +
+  scale_color_manual(name = "sdlog on the bound",
+                     values = c("TRUE" = "#D55E00", "FALSE" = "#0072B2")) +
+  scale_linetype_manual(name = "Reference", values = c("dashed", "dotted")) +
+  labs(x = "min_sdlog (log scale)", y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(),
+        strip.text = element_text(face = "bold", hjust = 0))
+```
+
+Two things limit what this shows.
+
+* **The bound moves the answer.** If the data cannot tell different widths apart,
+  the fitted width follows the bound until the bound is larger than any width the
+  data would prefer. Where the ratio levels off between the references, the
+  bound has stopped binding. Where it keeps changing with `min_sdlog`, it is
+  still being chosen by the bound.
+* **A bound is not a free fix.** `min_sdlog` applies to the whole fit, and what
+  helps this wave need not help another. In our runs, applying a single larger
+  bound to every scenario improved the flagged wave and increased the error of
+  other fast waves (`R0` of 4 and 6 with `gamma` of 0.3 and 0.4), where the
+  starting values matter more. That is why the main study uses the default and
+  treats this wave as a case where the method can fail.
+
+## Notes
+
+- The signal is the exact solution of the SIR equations. The SIR model with the
+  true parameters reproduces it with no error, so the error reported for ADC is
+  the cost of describing an SIR wave with one ADC term.
+- The two families have a different number of parameters (four nonlinear
+  parameters for `adc`, three for `emg`), so the comparison between them is a
+  comparison between two models of slightly different flexibility. The `edf` in
+  the tables accounts for that.
+- The wave depends on `R0` once time is rescaled by `gamma`, but the observation
+  window (160 days) does not rescale. Waves with a small `gamma` are cut off
+  early and are flagged by `tail_observed`. Fitted rates from those waves are not
+  expected to match the SIR tail rate.
+- The relation between the ADC `decay_rate` and the SIR tail rate is an
+  asymptotic one. The fitted `decay_rate` is the rate that best describes the
+  whole decline, so it is expected to be close to the tail rate, not equal to it.
+- The grid is fixed and small so the study runs quickly. A finer or random grid
+  of `R0` and `gamma` can be used by changing `R0_grid` and `gamma_grid`.
+- A fitted rise width below the sampling interval is not determined by the data.
+  The two families bound it differently: the `emg` width `sd` cannot go below the
+  grid spacing, while the `adc` width `sdlog * median_lag` is limited only by
+  `min_sdlog`, so an unresolved rise shows up as a very large rise rate in the
+  `adc` family. Such fits can still match the observed values well. It is the
+  rate, not the fit, that is unreliable. The last section of Part 2 shows the
+  effect of `min_sdlog` on one such wave.
+- The initial infection (0.1% of the population) is fixed. Changing it shifts the
+  time of the peak and so the fitted `xmedian`.
+- All metrics are in-sample and measure fit to the model output.
+- Timings, where shown, come from one machine and one session (see below) and
+  are single fits.
+
+## Computer used
+
+All computational experiments and speed benchmarks were conducted on a
+dedicated workstation equipped with an Apple M3 Pro processor (12 cores, 2.75
+GHz base clock) and 36 GB of system memory. The software environment ran on
+macOS 26.7.3.
+
+```{r session-info, eval = TRUE}
+sessionInfo()
+```

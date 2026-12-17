@@ -1,0 +1,364 @@
+---
+title: "Home values in Albemarle County: a single-term ADC fit vs. gamma, lognormal, spline, GAM, and Fourier fits"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Home values in Albemarle County: a single-term ADC fit vs. gamma, lognormal, spline, GAM, and Fourier fits}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+# Where the converted example data is stored (outside the package). Set once in
+# ~/.Renviron:  ADC_DATA_DIR=/path/to/a/folder
+data_dir <- Sys.getenv("ADC_DATA_DIR", unset = getOption("adc.data_dir", ""))
+
+# TRUE if the converted file exists, and never on CRAN.
+data_ready <- function(name) {
+  nzchar(data_dir) &&
+    file.exists(file.path(data_dir, paste0(name, ".rds"))) &&
+    identical(Sys.getenv("NOT_CRAN"), "true")
+}
+read_data <- function(name) readRDS(file.path(data_dir, paste0(name, ".rds")))
+
+have_alb <- data_ready("alb_homes")
+have_pkgs <- requireNamespace("mgcv", quietly = TRUE) &&
+  requireNamespace("ggplot2", quietly = TRUE)
+can_run <- have_alb && have_pkgs
+
+# Every chunk is evaluated only if the data and the suggested packages exist.
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  fig.width = 8,
+  fig.align = "center",
+  eval = can_run
+)
+```
+
+```{r libraries}
+library(adc)
+library(ggplot2)
+```
+
+## Purpose
+
+This vignette fits a **single** ADC term to the distribution of home values in
+Albemarle County, Virginia, and compares it with
+
+* two classical parametric densities, a gamma and a lognormal, and
+* three flexible curve fitters, a smoothing spline, a GAM, and a Fourier
+  regression.
+
+The signal here is one smooth, right-skewed hump, not a long sequence of
+peaks. That is a favorable case for a parametric density and, by design, an
+unfavorable one for the flexible fitters: splines, GAMs, and Fourier bases are
+built to follow arbitrary shapes in a long series, and they have no reason to
+prefer a hump with a long tail. They are included to show what happens when they
+are applied to this kind of signal anyway, and what a single ADC term gives
+instead: a curve with a handful of parameters that can each be interpreted. The
+comparison is not meant as a test of the smoothers on the task they were designed
+for.
+
+The `mgcv` and `ggplot2` packages are suggested dependencies of `adc` and are
+needed to run this vignette.
+
+## Data
+
+The home values come from the UVA Library StatLab tutorial *Getting Started with
+Gamma Regression* (Clay Ford,
+<http://static.lib.virginia.edu/statlab/materials/data/alb_homes.csv>). The data
+is **not distributed with this package**, so the code below downloads it and
+converts it. Please follow the source's terms of use and credit it in anything
+you publish.
+
+The signal that is fit is not the raw list of home values. It is the kernel
+density estimate of the total home values (R's `density()`), evaluated on a
+regular grid of the same length as the density output. Values above 2 million
+dollars are removed as outliers. The fitted curves are therefore fits to a
+smooth density estimate, and they show how well each family represents a smooth
+skewed hump. They are not fits to the individual sales.
+
+To reproduce the results:
+
+1. Set `ADC_DATA_DIR` to a folder outside the package (see the setup chunk).
+2. Run the `prepare-data` chunk once. It saves `alb_homes.rds` to
+   `ADC_DATA_DIR`.
+
+```{r prepare-data, eval = FALSE}
+homes <- read.csv(
+  "http://static.lib.virginia.edu/statlab/materials/data/alb_homes.csv"
+)
+density_fit <- density(homes$totalvalue)
+x <- seq(min(homes$totalvalue), max(homes$totalvalue),
+         length.out = length(density_fit$y))
+y <- density_fit$y
+
+# remove significant outliers (values above 2 million)
+keep <- x <= 2e6
+alb_homes <- data.frame(value = x[keep], frequency = y[keep])
+
+dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+saveRDS(alb_homes, file.path(data_dir, "alb_homes.rds"))
+```
+
+```{r data-note, eval = !can_run, echo = FALSE, results = "asis"}
+cat("> **Note:** the code in this vignette is shown but not run because")
+if (!have_alb) {
+  cat(" the home-value data was not found in `ADC_DATA_DIR` (run the code in",
+      "'Data' once to create it)")
+}
+if (!have_alb && !have_pkgs) cat(" and")
+if (!have_pkgs) cat(" the suggested packages `mgcv` and `ggplot2` are not installed")
+cat(".")
+```
+
+The price is rescaled to millions of dollars and the density to "per million
+dollars", so the numbers below are on a convenient scale. Every position, width
+and rate in this vignette is therefore in millions of dollars or per million
+dollars.
+
+```{r data}
+alb_homes <- read_data("alb_homes")
+stopifnot(identical(dim(alb_homes), c(132L, 2L)))  # as published
+
+x <- alb_homes$value / 1e6       # home value, $M
+y <- alb_homes$frequency * 1e6   # density, per $M
+```
+
+## Fitting the ADC model
+
+One ADC term is fit, with its starting values taken from the observed peak. The
+data are passed in their own units: with the default `normalize = TRUE`, `adc()`
+rescales them internally and returns the results in the units of `x` and `y`.
+The term has four nonlinear parameters, `start`, `median_lag`, `sdlog` and
+`decay_rate`, and one linear weight.
+
+```{r fit-adc}
+fit <- adc(x, y, n_terms = 1)
+fit$coefficients
+adc_metrics(y, fit$fitted.values, edf = fit$edf)
+```
+
+### What the parameters mean
+
+The accumulation reaches half its height at `xmedian = start + median_lag`. The
+width of the rise is `sdlog * median_lag`, so its rate is
+`1 / (sdlog * median_lag)`. The `decay_rate` is the rate of the exponential fall
+after the peak, so `1 / decay_rate` is the price scale over which the upper tail
+falls by a factor of `e`. Because `y` is a density, `linear_scale` is the area
+of the term over the data grid, which is the share of the homes it accounts for.
+
+```{r adc-rates}
+co <- fit$coefficients
+rise_width <- co$sdlog * co$median_lag
+rise_rate <- 1 / rise_width
+
+rates <- data.frame(
+  accumulation_median = co$xmedian,    # $M
+  rise_width = rise_width,             # $M
+  rise_rate = rise_rate,               # per $M
+  decay_rate = co$decay_rate,          # per $M
+  decay_scale = 1 / co$decay_rate,     # $M (e-folding distance of the tail)
+  rise_over_decay = rise_rate / co$decay_rate,
+  area = co$linear_scale
+)
+signif(rates, 3)
+```
+
+The ratio `rise_over_decay` is dimensionless: it compares how quickly the number
+of homes builds up as the price rises with how quickly it falls away in the upper
+tail. It does not depend on the units of price, so it can be compared across
+areas and across data sets.
+
+## Comparing to gamma and lognormal fits
+
+A gamma and a lognormal density are fit to the same data by nonlinear least
+squares. The fits are done on the normalized data (prices on 0 to 1, density with
+unit area), with starting values from the moments of the curve, and the fitted
+curves are converted back to the original units. Each has three parameters (a
+scale factor and two shape parameters). The gamma shape is bounded below by 1 so
+that its density is finite at the lowest price.
+
+```{r parametric-fits}
+normalized <- adc_normalize(x, y)
+dat <- data.frame(xn = normalized$x, yn = normalized$y)
+
+# Moments of the normalized density, used for the starting values.
+w <- dat$yn / sum(dat$yn)
+mu <- sum(w * dat$xn)
+v <- sum(w * (dat$xn - mu)^2)
+
+fit_dlnorm <- minpack.lm::nlsLM(
+  yn ~ b * dlnorm(xn, m, s),
+  data = dat[dat$xn > 0, ],
+  start = list(b = 1,
+               m = log(mu^2 / sqrt(v + mu^2)),
+               s = sqrt(log(1 + v / mu^2))),
+  lower = c(b = 0, m = -Inf, s = 1e-3)
+)
+
+fit_dgamma <- minpack.lm::nlsLM(
+  yn ~ b * dgamma(xn, m, s),
+  data = dat[dat$xn > 0, ],
+  start = list(b = 1, m = max(1.01, mu^2 / v), s = mu / v),
+  lower = c(b = 0, m = 1, s = 1e-3)
+)
+
+to_original <- function(fit) {
+  adc_unnormalize(normalized, y = predict(fit, newdata = dat))$y
+}
+fitted_lnorm <- to_original(fit_dlnorm)
+fitted_gamma <- to_original(fit_dgamma)
+```
+
+```{r plot-parametric, fig.height = 4.5}
+df_line <- data.frame(
+  x = x, observed = y, ADC = fit$fitted.values,
+  Gamma = fitted_gamma, Lognormal = fitted_lnorm
+)
+curve_colors <- c(ADC = "#D55E00", Gamma = "#009E73", Lognormal = "#0072B2")
+curve_types <- c(ADC = "solid", Gamma = "dashed", Lognormal = "dotted")
+
+ggplot(df_line, aes(x = x)) +
+  geom_line(aes(y = observed), color = "grey70", linewidth = 2.2) +
+  geom_line(aes(y = ADC, color = "ADC", linetype = "ADC"), linewidth = 0.9) +
+  geom_line(aes(y = Gamma, color = "Gamma", linetype = "Gamma"),
+            linewidth = 0.9) +
+  geom_line(aes(y = Lognormal, color = "Lognormal", linetype = "Lognormal"),
+            linewidth = 0.9) +
+  scale_color_manual(name = NULL, values = curve_colors) +
+  scale_linetype_manual(name = NULL, values = curve_types) +
+  labs(x = "Home value ($M)", y = "Density (per $M)") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "top")
+```
+
+The grey curve is the observed density.
+
+## Comparing to a spline, a GAM and a Fourier regression
+
+`adc_compare()` fits the three flexible methods to the same data and reports the
+same metrics, using the ADC fit that was already made. As in the other vignettes,
+there are two comparisons.
+
+* **Selected complexity:** each method uses its own selection rule (GCV for the
+  spline, REML for the GAM, and GCV over odd basis sizes for the Fourier
+  regression).
+* **Matched complexity:** each method is forced to the effective degrees of
+  freedom of the ADC fit. Here that is a very small number, because ADC uses
+  one term, so this shows what the flexible methods can do when they are given
+  only as many parameters as one ADC term.
+
+The positivity-constrained GAM (`scasm()`) would be a natural choice for a
+density, but it is left out here to keep the comparison to the three methods
+named above.
+
+```{r compare}
+cmp <- adc_compare(
+  x, y,
+  adc_fit = fit,
+  methods = c("spline", "gam", "fft")
+)
+```
+
+```{r table-helpers}
+tab_cols <- c("method", "edf", "rmse", "rel_error", "ccc", "aic")
+method_order <- c("ADC", "Gamma", "Lognormal", "Spline", "GAM", "FFT")
+
+# Metrics for a fitted curve with a known number of parameters.
+score <- function(name, fitted, n_par) {
+  m <- adc_metrics(y, fitted, edf = n_par)
+  data.frame(method = name, edf = m$edf, rmse = m$rmse,
+             rel_error = m$rel_error, ccc = m$ccc, aic = m$aic)
+}
+parametric <- rbind(
+  score("Gamma", fitted_gamma, length(coef(fit_dgamma))),
+  score("Lognormal", fitted_lnorm, length(coef(fit_dlnorm)))
+)
+
+format_tab <- function(tab) {
+  tab <- rbind(tab[tab_cols], parametric)
+  tab <- tab[match(method_order, tab$method), ]
+  tab[-1] <- signif(tab[-1], 3)
+  rownames(tab) <- NULL
+  tab
+}
+```
+
+### Comparison 1: each method at its selected complexity
+
+```{r selected}
+format_tab(cmp$selected)
+```
+
+The gamma and lognormal rows use their three fitted parameters as the `edf`.
+Fourier basis size selected by GCV:
+`r if (can_run) cmp$settings$fourier_basis else "NA"` (grid limit
+`r if (can_run) cmp$settings$fourier_max else "NA"`). GAM basis dimension:
+`r if (can_run) cmp$settings$k_basis else "NA"`.
+
+### Comparison 2: all methods at ADC's effective degrees of freedom
+
+```{r matched}
+format_tab(cmp$matched)
+```
+
+The `edf` column shows the complexity each method actually achieved. The Fourier
+`edf` is an odd integer, and the GAM value depends on the tolerance of the
+smoothing-parameter search, so these match the ADC `edf` only approximately. The
+gamma and lognormal rows are the same as above, because they have a fixed number
+of parameters.
+
+### Can the curve go negative?
+
+A density cannot be negative, and ADC, the gamma and the lognormal cannot produce
+a negative value. The flexible methods have no such restriction. The minimum
+fitted value for each method:
+
+```{r min-fitted}
+min_fitted <- function(which) {
+  c(sapply(cmp$fitted[[which]], min),
+    Gamma = min(fitted_gamma), Lognormal = min(fitted_lnorm))[method_order]
+}
+signif(rbind(selected = min_fitted("selected"),
+             matched = min_fitted("matched")), 3)
+```
+
+### Fits at the selected complexity
+
+```{r plot-selected, fig.height = 8}
+adc_compare_plot(cmp, "fit")
+```
+
+### Fits at ADC's effective degrees of freedom
+
+```{r plot-matched, fig.height = 8}
+adc_compare_plot(cmp, "fit", which = "matched")
+```
+
+## Notes
+
+- All metrics are in-sample and measure fit to the observed density curve, which
+  is itself a smooth estimate, not the raw sales. Differences between methods
+  therefore show how well each family represents a smooth, right-skewed hump.
+  They say nothing about prediction.
+- This is a single unimodal curve, the case that suits a parametric density best
+  and a flexible smoother least. A method that does well here is not
+  necessarily better in general, and one that does poorly is not a poor method.
+- ADC's `edf` does not account for the choice of one term, and the gamma and
+  lognormal counts do not account for the choice of those families.
+- The kernel density estimate has its own smoothing (bandwidth) choice, which
+  all of the fits inherit.
+- Timings in the tables come from one machine and one session (see below), and
+  include each method's selection step.
+
+## Computer used
+
+All computational experiments and speed benchmarks were conducted on a
+dedicated workstation equipped with an Apple M3 Pro processor (12 cores, 2.75
+GHz base clock) and 36 GB of system memory. The software environment ran on
+macOS 26.7.3.
+
+```{r session-info, eval = TRUE}
+sessionInfo()
+```

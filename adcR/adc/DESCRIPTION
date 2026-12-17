@@ -1,0 +1,45 @@
+Package: adc
+Title: Fit Accumulation-Decay Curve Models
+Version: 0.0.0.9000
+Authors@R:
+    c(
+        person("Matthew", "Kunz", , "matthew.kunz@inl.gov", role = c("aut", "cre"), comment = c(ORCID = '0000-0001-8878-8274')),
+        person("Jieun", "Lee", , "jieun.lee@inl.gov", role = "ctb"),
+        person("Jaden", "Palmer", , "jaden.palmer@inl.gov", role = "ctb")
+    )
+Description: Fits accumulation-decay curve (ADC) models to univariate data.
+    Each term is an accumulation cumulative distribution function multiplied
+    by an exponential decay. Two families are provided: a lognormal
+    accumulation ("adc") and a normal accumulation ("emg", proportional to an
+    exponentially modified Gaussian). Starting values are taken from the
+    peaks of the signal. The nonlinear parameters are estimated with a
+    ridge-regularized variable projection objective optimized by a bounded
+    Levenberg-Marquardt solver, which profiles out the non-negative linear
+    weights solved by ridge regression. Fit metrics use effective degrees of
+    freedom, so ADC fits can be compared with spline, generalized additive
+    model, and Fourier fits.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Imports:
+    minpack.lm (>= 1.2.4),
+    nnls (>= 1.5),
+    pracma (>= 2.4.6),
+    stats,
+    utils
+Suggests:
+    testthat (>= 3.1.5),
+    ggplot2 (>= 4.0.3),
+    ggpubr (>= 0.6.3),
+    knitr,
+    rmarkdown,
+    mgcv (>= 1.9.4),
+    RhpcBLASctl,
+    fda (>= 6.3.0),
+    deSolve (>= 1.42)
+Config/testthat/edition: 3
+Depends:
+    R (>= 3.5)
+LazyData: true
+VignetteBuilder: knitr
+Config/roxygen2/version: 8.1.1

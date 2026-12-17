@@ -1,0 +1,426 @@
+---
+title: "Solar spectral irradiance: a single-term ADC fit checked against Planck's law, with spline, GAM, and Fourier fits"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Solar spectral irradiance: a single-term ADC fit checked against Planck's law, with spline, GAM, and Fourier fits}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+# Where the converted example data is stored (outside the package). Set once in
+# ~/.Renviron:  ADC_DATA_DIR=/path/to/a/folder
+data_dir <- Sys.getenv("ADC_DATA_DIR", unset = getOption("adc.data_dir", ""))
+
+# TRUE if the converted file exists, and never on CRAN.
+data_ready <- function(name) {
+  nzchar(data_dir) &&
+    file.exists(file.path(data_dir, paste0(name, ".rds"))) &&
+    identical(Sys.getenv("NOT_CRAN"), "true")
+}
+read_data <- function(name) readRDS(file.path(data_dir, paste0(name, ".rds")))
+
+have_solar <- data_ready("solar_irradiance")
+have_pkgs <- requireNamespace("mgcv", quietly = TRUE) &&
+  requireNamespace("ggplot2", quietly = TRUE)
+can_run <- have_solar && have_pkgs
+
+# Every chunk is evaluated only if the data and the suggested packages exist.
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  fig.width = 8,
+  fig.align = "center",
+  eval = can_run
+)
+```
+
+```{r libraries}
+library(adc)
+library(ggplot2)
+```
+
+## Purpose
+
+This vignette fits a **single** ADC term to the measured solar spectral
+irradiance and checks the result against a known physics-based model, Planck's
+law for blackbody radiation. The ADC fit is purely empirical: it contains no
+physical assumptions. Planck's law gives the curve that the sun's irradiance
+would follow if it radiated as a blackbody at its effective temperature, from the
+sun's radius and its distance from the earth. Agreement between the two is a
+useful check on the empirical fit, not something guaranteed by construction.
+The real spectrum is not a perfect blackbody, so some disagreement is expected.
+
+The ADC fit and the physical model are also compared with three flexible curve
+fitters, a smoothing spline, a GAM, and a Fourier regression. As in the home
+values vignette, this is not a fair test of those methods. They are built to
+follow arbitrary shapes in long series and have no reason to prefer a single
+hump, so they are included to show what happens when they are applied to this
+kind of signal, and what a single ADC term gives instead: a curve with a
+handful of parameters that can be interpreted.
+
+The `mgcv` and `ggplot2` packages are suggested dependencies of `adc` and are
+needed to run this vignette.
+
+## Data
+
+The data are the ASTM E-490 air-mass-zero solar spectral irradiance
+(<https://www.nlr.gov/grid/solar-resource/spectra-astm-e490>, file
+`e490_00a_amo.xls`, accessed May 27, 2026). The data is **not distributed with
+this package**, so the code below downloads it and converts it. Please follow the
+source's terms of use and credit it in anything you publish.
+
+The spreadsheet gives the wavelength in microns and the irradiance in
+W / m^2 / micron. The conversion keeps wavelengths below 4 microns, where the
+spectrum has fallen back to a small fraction of its maximum.
+
+To reproduce the results:
+
+1. Set `ADC_DATA_DIR` to a folder outside the package (see the setup chunk).
+2. Install `readxl`, which is used only for this one-time conversion.
+3. Run the `prepare-data` chunk once. It downloads the spreadsheet and saves
+   `solar_irradiance.rds` to `ADC_DATA_DIR`.
+
+```{r prepare-data, eval = FALSE}
+dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+xls <- file.path(data_dir, "e490_00a_amo.xls")
+if (!file.exists(xls)) {
+  utils::download.file(
+    "https://www.nlr.gov/media/docs/libraries/grid/e490_00a_amo.xls",
+    xls, mode = "wb"
+  )
+}
+e490 <- as.data.frame(readxl::read_excel(xls, range = readxl::cell_cols("A:B")))
+names(e490) <- c("wavelength", "e490")      # microns, W / m^2 / micron
+e490 <- e490[stats::complete.cases(e490), ]
+
+solar_irradiance <- e490[e490$wavelength < 4, ]   # keep wavelengths below 4 microns
+saveRDS(solar_irradiance, file.path(data_dir, "solar_irradiance.rds"))
+```
+
+```{r data-note, eval = !can_run, echo = FALSE, results = "asis"}
+cat("> **Note:** the code in this vignette is shown but not run because")
+if (!have_solar) {
+  cat(" the solar irradiance data was not found in `ADC_DATA_DIR` (run the code",
+      "in 'Data' once to create it)")
+}
+if (!have_solar && !have_pkgs) cat(" and")
+if (!have_pkgs) cat(" the suggested packages `mgcv` and `ggplot2` are not installed")
+cat(".")
+```
+
+```{r data}
+solar_irradiance <- read_data("solar_irradiance")
+stopifnot(identical(dim(solar_irradiance), c(1521L, 2L)))  # as published
+
+x <- solar_irradiance$wavelength   # microns
+y <- solar_irradiance$e490         # W / m^2 / micron
+```
+
+The wavelength grid is not uniform: the steps are fine at short wavelengths and
+coarser at long ones.
+
+## Planck's law
+
+Planck's law gives the spectral irradiance of a blackbody at the earth: the
+spectral radiant exitance of the sun's surface scaled by the square of the ratio
+of the sun's radius to the sun-earth distance. The constants below are the
+nominal solar values adopted by the International Astronomical Union (IAU 2015):
+an effective temperature of 5772 K, a radius of 6.957e8 m, and a distance of one
+astronomical unit, 1.495978707e11 m.
+
+```{r planck}
+# Blackbody spectral irradiance at the earth, in W / m^2 / um, for a wavelength
+# `lambda` in um. `scale` is a multiplier, 1 for the physical model.
+planck_irradiance <- function(lambda,
+                              temperature = 5772,        # K
+                              radius = 6.957e8,          # m, nominal sun radius
+                              distance = 1.495978707e11, # m, one astronomical unit
+                              scale = 1,
+                              planck = 6.62607015e-34,
+                              light_speed = 299792458,
+                              boltzmann = 1.380649e-23) {
+  # (Sun radius / sun-earth distance)^2
+  scale_factor <- (radius / distance)^2
+  exponent <- planck * light_speed / (lambda * 1e-6 * boltzmann * temperature)
+  # The factor 1e24 converts lambda^5 from um^5 to m^5 and the result from
+  # per m to per um.
+  scale * 2 * pi * planck * light_speed^2 / lambda^5 / expm1(exponent) *
+    scale_factor * 1e24
+}
+
+fitted_planck <- planck_irradiance(x)
+```
+
+This curve has **no fitted parameters**: every constant comes from physics. As a
+reference for how well any blackbody could match the measured spectrum, a second
+version lets the temperature and an overall scale be fit to the data by
+nonlinear least squares. This has two parameters.
+
+```{r planck-fit}
+planck_data <- data.frame(x = x, y = y)
+fit_planck <- minpack.lm::nlsLM(
+  y ~ s * planck_irradiance(x, temperature = tt),
+  data = planck_data,
+  start = list(s = 1, tt = 5772),
+  lower = c(s = 0, tt = 1000)
+)
+coef(fit_planck)
+fitted_planck_free <- predict(fit_planck)
+```
+
+Here `tt` is the fitted temperature in kelvin and `s` is the fitted scale, which
+would be 1 if the measured spectrum had the physical amplitude.
+
+## Fitting the ADC model
+
+One ADC term is fit, with its starting values taken from the observed peak.
+`adc()` rescales the data internally and returns the fitted curve in the units
+of `y`. The term has four nonlinear parameters, `start`, `median_lag`, `sdlog`
+and `decay_rate`, and one linear weight.
+
+```{r fit-adc}
+fit <- adc(x, y, n_terms = 1)
+fit$coefficients
+adc_metrics(y, fit$fitted.values, edf = fit$edf)
+```
+
+### What the parameters mean
+
+The accumulation reaches half its height at `xmedian = start + median_lag`. The
+width of the rise is `sdlog * median_lag`, so its rate is
+`1 / (sdlog * median_lag)`. The `decay_rate` is the rate of the exponential fall
+after the peak, so `1 / decay_rate` is the wavelength scale over which the long
+wavelength side falls by a factor of `e`. Because the curve is an irradiance,
+`linear_scale` is the area of the term over the data grid: the irradiance, in
+W / m^2, that the term accounts for.
+
+```{r adc-rates}
+co <- fit$coefficients
+rise_width <- co$sdlog * co$median_lag
+rise_rate <- 1 / rise_width
+
+rates <- data.frame(
+  accumulation_median = co$xmedian,    # um
+  rise_width = rise_width,             # um
+  rise_rate = rise_rate,               # per um
+  decay_rate = co$decay_rate,          # per um
+  decay_scale = 1 / co$decay_rate,     # um (e-folding distance)
+  rise_over_decay = rise_rate / co$decay_rate,
+  area = co$linear_scale               # W / m^2
+)
+signif(rates, 3)
+```
+
+The ratio `rise_over_decay` is dimensionless: it compares how quickly the
+irradiance builds up on the short wavelength side with how quickly it falls away
+on the long wavelength side.
+
+## Checking against the physical model
+
+### Where is the maximum?
+
+Wien's displacement law gives the wavelength of the maximum of a blackbody
+spectrum, `2897.771955 / temperature` microns for a temperature in kelvin. For
+the sun's effective temperature this is the wavelength of the Planck curve's
+maximum. The measured spectrum has its own maximum, which need not be the same,
+because the real spectrum is not a perfect blackbody. Its ultraviolet and visible
+part is irregular, mainly because of absorption lines.
+
+```{r peaks}
+wien <- 2897.771955 / 5772
+peaks <- data.frame(
+  quantity = c("Measured maximum", "ADC fitted maximum",
+               "Planck maximum (5772 K)", "Wien's law (5772 K)",
+               "Planck maximum (fitted temperature)"),
+  wavelength_um = c(x[which.max(y)], x[which.max(fit$fitted.values)],
+                    x[which.max(fitted_planck)], wien,
+                    x[which.max(fitted_planck_free)])
+)
+peaks$wavelength_um <- signif(peaks$wavelength_um, 4)
+peaks
+```
+
+The maxima of the fitted curves are read from the wavelength grid, so they are
+only as precise as its spacing there.
+
+### Total irradiance
+
+Integrating each curve over the wavelength range gives the total irradiance in
+W / m^2. A blackbody with the sun's temperature, radius and distance has a known
+total, so this is a check of the amplitude of the physical model and of the fit.
+
+```{r total-irradiance}
+trapezoid <- function(x, y) sum(diff(x) * (head(y, -1) + tail(y, -1)) / 2)
+
+totals <- data.frame(
+  curve = c("Measured (E-490)", "ADC", "Planck (5772 K)",
+            "Planck (fitted)"),
+  irradiance = c(trapezoid(x, y), trapezoid(x, fit$fitted.values),
+                 trapezoid(x, fitted_planck),
+                 trapezoid(x, fitted_planck_free))
+)
+totals$ratio_to_measured <- totals$irradiance / totals$irradiance[1]
+totals[-1] <- signif(totals[-1], 4)
+totals
+```
+
+For ADC, `irradiance` equals `linear_scale` in the coefficients table, because
+the column of the design matrix has unit area on the data grid.
+
+### The curves
+
+```{r plot-physics, fig.height = 4.5}
+df_line <- data.frame(
+  x = x, measured = y, ADC = fit$fitted.values,
+  Planck = fitted_planck, Planck_fitted = fitted_planck_free
+)
+curve_colors <- c(ADC = "#D55E00", Planck = "#009E73",
+                  "Planck (fitted)" = "#0072B2")
+curve_types <- c(ADC = "solid", Planck = "dashed", "Planck (fitted)" = "dotted")
+
+ggplot(df_line, aes(x = x)) +
+  geom_line(aes(y = measured), color = "grey65", linewidth = 1.6) +
+  geom_line(aes(y = ADC, color = "ADC", linetype = "ADC"), linewidth = 0.9) +
+  geom_line(aes(y = Planck, color = "Planck", linetype = "Planck"),
+            linewidth = 0.9) +
+  geom_line(aes(y = Planck_fitted, color = "Planck (fitted)",
+                linetype = "Planck (fitted)"), linewidth = 0.9) +
+  scale_color_manual(name = NULL, values = curve_colors) +
+  scale_linetype_manual(name = NULL, values = curve_types) +
+  labs(x = expression(paste("Wavelength (", mu, "m)")),
+       y = expression(paste("Irradiance (W / ", m^2, " / ", mu, "m)"))) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "top")
+```
+
+The grey curve is the measured spectrum.
+
+## Comparing to a spline, a GAM and a Fourier regression
+
+`adc_compare()` fits the three flexible methods to the same data and reports the
+same metrics, using the ADC fit that was already made. As in the other
+vignettes, there are two comparisons.
+
+* **Selected complexity:** each method uses its own selection rule (GCV for the
+  spline, REML for the GAM, and GCV over odd basis sizes for the Fourier
+  regression).
+* **Matched complexity:** each method is forced to the effective degrees of
+  freedom of the ADC fit, which is small because ADC uses one term.
+
+The positivity-constrained GAM (`scasm()`) is left out to keep the comparison to
+the three methods named above.
+
+```{r compare}
+cmp <- adc_compare(
+  x, y,
+  adc_fit = fit,
+  methods = c("spline", "gam", "fft")
+)
+```
+
+```{r table-helpers}
+tab_cols <- c("method", "edf", "rmse", "rel_error", "ccc", "aic")
+method_order <- c("ADC", "Planck", "Planck (fitted)", "Spline", "GAM", "FFT")
+
+# Metrics for a fitted curve with a known number of parameters.
+score <- function(name, fitted, n_par) {
+  m <- adc_metrics(y, fitted, edf = n_par)
+  data.frame(method = name, edf = m$edf, rmse = m$rmse,
+             rel_error = m$rel_error, ccc = m$ccc, aic = m$aic)
+}
+physical <- rbind(
+  score("Planck", fitted_planck, 0),
+  score("Planck (fitted)", fitted_planck_free, length(coef(fit_planck)))
+)
+
+format_tab <- function(tab) {
+  tab <- rbind(tab[tab_cols], physical)
+  tab <- tab[match(method_order, tab$method), ]
+  tab[-1] <- signif(tab[-1], 3)
+  rownames(tab) <- NULL
+  tab
+}
+```
+
+### Comparison 1: each method at its selected complexity
+
+```{r selected}
+format_tab(cmp$selected)
+```
+
+The `Planck` row has no fitted parameters (`edf` 0), and `Planck (fitted)` has
+two. Fourier basis size selected by GCV:
+`r if (can_run) cmp$settings$fourier_basis else "NA"` (grid limit
+`r if (can_run) cmp$settings$fourier_max else "NA"`). GAM basis dimension:
+`r if (can_run) cmp$settings$k_basis else "NA"`.
+
+### Comparison 2: all methods at ADC's effective degrees of freedom
+
+```{r matched}
+format_tab(cmp$matched)
+```
+
+The `edf` column shows the complexity each method actually achieved. The Fourier
+`edf` is an odd integer, and the GAM value depends on the tolerance of the
+smoothing-parameter search, so these match the ADC `edf` only approximately. The
+Planck rows are the same as above, because they have a fixed number of
+parameters.
+
+### Can the curve go negative?
+
+An irradiance cannot be negative. ADC and the Planck curves cannot produce a
+negative value, and the flexible methods are not restricted. The minimum fitted
+value for each method, in W / m^2 / micron:
+
+```{r min-fitted}
+min_fitted <- function(which) {
+  c(sapply(cmp$fitted[[which]], min),
+    Planck = min(fitted_planck),
+    "Planck (fitted)" = min(fitted_planck_free))[method_order]
+}
+signif(rbind(selected = min_fitted("selected"),
+             matched = min_fitted("matched")), 3)
+```
+
+### Fits at the selected complexity
+
+```{r plot-selected, fig.height = 8}
+adc_compare_plot(cmp, "fit")
+```
+
+### Fits at ADC's effective degrees of freedom
+
+```{r plot-matched, fig.height = 8}
+adc_compare_plot(cmp, "fit", which = "matched")
+```
+
+## Notes
+
+- All metrics are in-sample and measure fit to the measured spectrum. They say
+  nothing about prediction.
+- The Planck curve is a model with no free parameters, so its error measures how
+  far the sun is from a blackbody at 5772 K, not how well a model was fit. The
+  `Planck (fitted)` row shows how close any blackbody can get, and the fitted
+  temperature need not be the sun's effective temperature.
+- The two curve families have different tails. A blackbody falls off as a power
+  of wavelength on the long wavelength side, while an ADC term decays
+  exponentially, so the long wavelength tail is where the two are expected to
+  differ most. The fit stops at 4 microns.
+- This is a single hump, the case that suits a parametric curve best and a
+  flexible smoother least. A method that does well here is not necessarily better
+  in general, and one that does poorly is not a poor method.
+- ADC's `edf` does not account for the choice of one term.
+- Timings in the tables come from one machine and one session (see below), and
+  include each method's selection step.
+
+## Computer used
+
+All computational experiments and speed benchmarks were conducted on a
+dedicated workstation equipped with an Apple M3 Pro processor (12 cores, 2.75
+GHz base clock) and 36 GB of system memory. The software environment ran on
+macOS 26.7.3.
+
+```{r session-info, eval = TRUE}
+sessionInfo()
+```

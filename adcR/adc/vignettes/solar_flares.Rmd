@@ -1,0 +1,403 @@
+---
+title: "Sunspot series: ADC vs. spline, GAM, scasm, and Fourier regression"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Sunspot series: ADC vs. spline, GAM, scasm, and Fourier regression}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+# Where the converted example data is stored (outside the package). Set once in
+# ~/.Renviron:  ADC_DATA_DIR=/path/to/a/folder
+data_dir <- Sys.getenv("ADC_DATA_DIR", unset = getOption("adc.data_dir", ""))
+
+# TRUE if the converted file exists, and never on CRAN.
+data_ready <- function(name) {
+  nzchar(data_dir) &&
+    file.exists(file.path(data_dir, paste0(name, ".rds"))) &&
+    identical(Sys.getenv("NOT_CRAN"), "true")
+}
+read_data <- function(name) readRDS(file.path(data_dir, paste0(name, ".rds")))
+
+have_sun <- data_ready("sun_spots")
+have_pkgs <- requireNamespace("mgcv", quietly = TRUE) &&
+  requireNamespace("ggplot2", quietly = TRUE)
+can_run <- have_sun && have_pkgs
+
+# Every chunk is evaluated only if the data and the suggested packages exist.
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  fig.width = 8,
+  fig.align = "center",
+  eval = can_run
+)
+```
+
+```{r libraries}
+library(adc)
+library(ggplot2)
+```
+
+## Purpose
+
+Compare ADC with a smoothing spline, a GAM, a shape-constrained GAM
+(`mgcv::scasm()`), and a Fourier regression on the monthly sunspot series, using the same data, the same
+metrics, and one common measure of model complexity. The comparison is done
+with `adc_compare()`. The `mgcv` and `ggplot2` packages are suggested
+dependencies of `adc` and are needed to run this vignette.
+
+| Metric | Definition |
+|---|---|
+| `edf` | Effective degrees of freedom: trace of the matrix mapping `y` to the fitted values. |
+| `rmse` | `sqrt(mean(r^2))`, in sunspot counts, with `r` the residuals. |
+| `rel_error` | Relative error, `sqrt(sum(r^2) / sum(y^2))`. |
+| `ccc` | Lin's concordance correlation coefficient between `y` and the fitted values. |
+| `aic` | `n * log(sum(r^2) / n) + 2 * edf`. Comparable only between methods fit to the same `y`. |
+| `roughness` | Integrated squared curvature of the fitted curve (second divided differences), with `x` rescaled to [0, 1] and the fit divided by the range of `y`. Dimensionless. |
+| `tv_ratio` | Total variation of the fitted values divided by their range (1 for a monotone curve). |
+| `turning_points` | Number of local maxima and minima of the fitted values. |
+| `seconds` | Median wall-clock fit time, including any internal selection step. |
+
+How `edf` is obtained for each method:
+
+| Method | `edf` |
+|---|---|
+| ADC | `fit$edf` (linearized at the solution, includes the intercept if one is fitted). |
+| Spline | `smooth.spline()$df` (trace of the smoother matrix). |
+| GAM | `sum(fit$edf)` from `mgcv` (trace of the influence matrix, includes the intercept). |
+| scasm | `sum(fit$edf)` from `mgcv::scasm()`. With active constraints this is approximate. |
+| Fourier | Rank of the least-squares fit (number of basis functions). |
+
+## Data
+
+The monthly sunspot numbers come from the NOAA Space Weather Prediction Center
+(<https://services.swpc.noaa.gov/json/solar-cycle/observed-solar-cycle-indices.json>,
+accessed May 27, 2026). The data is **not distributed with this package**, so
+the code below downloads it and converts it. Please follow NOAA's terms of use
+and credit NOAA in anything you publish.
+
+To reproduce the results:
+
+1. Set `ADC_DATA_DIR` to a folder outside the package (see the setup chunk).
+2. Install `jsonlite`, which is used only for this one-time conversion.
+3. Run the `prepare-data` chunk once. It saves `sun_spots.rds` to `ADC_DATA_DIR`.
+
+NOAA's file is a live feed that gains a record every month, so the code keeps the
+records up to April 2026, which is the snapshot used here. NOAA can also revise
+recent months, so values near the end of the series may differ slightly from the
+results shown here.
+
+```{r prepare-data, eval = FALSE}
+noaa <- jsonlite::fromJSON(
+  "https://services.swpc.noaa.gov/json/solar-cycle/observed-solar-cycle-indices.json"
+)
+noaa <- noaa[noaa$`time-tag` <= "2026-04", ]
+
+month_date <- as.Date(paste0(noaa$`time-tag`, "-01"))
+keep <- noaa$ssn > 0                                      # drop missing / zero
+sun_spots <- data.frame(
+  day = seq_len(nrow(noaa))[keep],                        # month index in the full series
+  ssn = noaa$ssn[keep],
+  date = month_date[keep]
+)
+
+dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+saveRDS(sun_spots, file.path(data_dir, "sun_spots.rds"))
+```
+
+```{r data-note, eval = !can_run, echo = FALSE, results = "asis"}
+cat("> **Note:** the code in this vignette is shown but not run because")
+if (!have_sun) {
+  cat(" the sunspot data was not found in `ADC_DATA_DIR` (run the code in",
+      "'Data' once to create it)")
+}
+if (!have_sun && !have_pkgs) cat(" and")
+if (!have_pkgs) cat(" the suggested packages `mgcv` and `ggplot2` are not installed")
+cat(".")
+```
+
+All methods are fit to the original series, so errors are in sunspot counts. The
+grid `x` is the month index (one step per monthly record), so every position,
+width and rate in this vignette is measured in months or per month.
+
+```{r data}
+sun_spots <- read_data("sun_spots")
+stopifnot(identical(dim(sun_spots), c(3261L, 3L)))  # as published
+
+actual_date <- as.Date(sun_spots$date)
+x <- sun_spots$day
+y <- sun_spots$ssn
+```
+
+## Fits
+
+ADC uses 26 terms (one per visually identified cycle; `adc_start()` adds one
+more if the series starts mid-cycle) and an intercept. The other methods are
+configured as follows.
+
+* **Spline:** `smooth.spline()` with GCV (selected), or `df` set to the ADC
+  `edf` (matched).
+* **GAM and `scasm()`:** the same B-spline basis (`bs = "bs"` and
+  `bs = "sc"`), the same basis dimension (twice the spline's `df`), and the
+  same penalty, so the shape constraint is the only difference between them.
+  The GAM is fit by REML and `scasm()` by its extended Fellner-Schall method.
+  The constraint is positivity (`xt = "+"`): counts cannot be negative. The
+  series has no global monotone or convex shape. `scasm()` is fit without a
+  separate intercept, because its constraint applies to the whole curve.
+* **Fourier:** the basis size is chosen by GCV over odd sizes from 11 to 301.
+* **Matched comparison:** every method is forced to the `edf` of the ADC fit.
+  The GAM and `scasm()` smoothing parameter is searched, the Fourier basis uses
+  the nearest odd size.
+
+The frontier repeats the matched comparison at several ADC term counts.
+
+```{r fit}
+cmp <- adc_compare(
+  x, y,
+  n_terms = 26,
+  adc_args = list(intercept = TRUE),
+  frontier_terms = c(10, 18, 26, 34)
+)
+```
+
+## Comparison 1: each method at its selected complexity
+
+```{r selected}
+tab_selected <- cmp$selected
+tab_selected[-1] <- round(tab_selected[-1], 3)
+tab_selected
+```
+
+Fourier basis size selected by GCV: `r if (can_run) cmp$settings$fourier_basis else "NA"` (grid limit
+`r if (can_run) cmp$settings$fourier_max else "NA"`). GAM and `scasm()` basis dimension:
+`r if (can_run) cmp$settings$k_basis else "NA"`.
+
+## Comparison 2: all methods at ADC's effective degrees of freedom
+
+```{r matched}
+tab_matched <- cmp$matched
+tab_matched[-1] <- round(tab_matched[-1], 3)
+tab_matched
+```
+
+The `edf` column shows the complexity actually achieved by each method. The
+Fourier `edf` is an odd integer, the GAM and `scasm()` values depend on the
+tolerance of the smoothing-parameter search, so these match the ADC `edf` only
+approximately. Times for the GAM and
+`scasm()` exclude the search.
+
+Constraint check: minimum fitted value for each method (the `scasm()` curve is
+constrained to be non-negative).
+
+```{r min-fitted}
+round(sapply(cmp$fitted$selected, min), 3)
+```
+
+## RMSE against effective degrees of freedom
+
+Each ADC fit with the given number of terms is paired with the spline, GAM,
+and Fourier fits matched to its `edf` (`scasm()` is omitted from the
+frontier because of its run time).
+
+```{r frontier, fig.height = 4}
+adc_compare_plot(cmp, "frontier")
+```
+
+## Smoothness
+
+Fitting error alone does not say how smooth a curve is. A curve that follows
+every month-to-month fluctuation has a small error and a large amount of
+curvature. This section compares the smoothness of the five techniques in three
+ways, first from the smoothness measures in the comparison tables and then with
+`adc_metrics()`.
+
+### Smoothness measures
+
+These columns come from the tables above (see the metric definitions at the
+start). They are computed from the fitted values only, so they describe the
+curve and not the fit to the data.
+
+* **`roughness`:** integrated squared curvature. Lower is smoother.
+* **`tv_ratio`:** total variation divided by range. A value near 1 means the
+  curve travels little more than its range, and a large value means a lot of
+  up-and-down movement.
+* **`turning_points`:** the number of local maxima and minima.
+
+```{r smoothness-table}
+smooth_cols <- c("method", "edf", "roughness", "tv_ratio", "turning_points")
+format_smooth <- function(tab) {
+  tab <- tab[smooth_cols]
+  tab$edf <- round(tab$edf, 2)
+  tab$roughness <- signif(tab$roughness, 3)
+  tab$tv_ratio <- round(tab$tv_ratio, 2)
+  tab
+}
+```
+
+At each method's selected complexity:
+
+```{r smoothness-selected}
+format_smooth(cmp$selected)
+```
+
+At ADC's effective degrees of freedom, where the methods have about the same
+complexity, so the differences reflect the shape each family can take:
+
+```{r smoothness-matched}
+format_smooth(cmp$matched)
+```
+
+### Smoothness against complexity
+
+Each ADC fit in the frontier is paired with the other methods at the same
+`edf`. Roughness is shown on a logarithmic axis.
+
+```{r smoothness-frontier, fig.height = 4}
+method_colors <- c(
+  ADC = "#D55E00", Spline = "#0072B2", GAM = "#009E73",
+  scasm = "#CC79A7", FFT = "#56B4E9"
+)
+frontier <- cmp$frontier
+frontier$method <- factor(frontier$method, levels = names(method_colors))
+
+ggplot(frontier, aes(x = edf, y = roughness, color = method)) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 2) +
+  scale_y_log10() +
+  scale_color_manual(values = method_colors, name = NULL, drop = TRUE) +
+  labs(x = "Effective degrees of freedom", y = "Roughness (log scale)") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "top")
+```
+
+### Agreement with the ADC curve, using `adc_metrics()`
+
+`adc_metrics()` compares two series. Taking the ADC fitted curve as the
+reference, `adc_metrics(adc_curve, other_curve)` measures how far each
+technique's curve is from the ADC curve. This is a comparison between smooth
+curves, not against the data. Small differences mean that the technique
+produces nearly the same curve. Large differences mean that it follows
+different structure, such as extra wiggles.
+
+```{r agreement}
+agreement <- function(which) {
+  fits <- cmp$fitted[[which]]
+  others <- setdiff(names(fits), "ADC")
+  rows <- lapply(others, function(m) {
+    r <- adc_metrics(fits$ADC, fits[[m]])
+    data.frame(fit = which, method = m, rmse = r$rmse,
+               rel_error = r$rel_error, ccc = r$ccc)
+  })
+  do.call(rbind, rows)
+}
+agree <- rbind(agreement("selected"), agreement("matched"))
+agree[-(1:2)] <- signif(agree[-(1:2)], 3)
+agree
+```
+
+### Following the month-to-month changes, using `adc_metrics()`
+
+A smoother curve follows less of the month-to-month variation. Applying
+`adc_metrics()` to the *changes* from one month to the next,
+`adc_metrics(diff(y), diff(fitted))`, measures how much of that variation each
+curve reproduces. A `rel_error` near 1 and a `ccc` near 0 mean that the curve
+ignores the month-to-month changes, so it is smooth. Smaller errors and a larger
+`ccc` mean that the curve follows them more closely, so it is rougher. Read this
+table together with the roughness above.
+
+```{r tracking}
+tracking <- function(which) {
+  fits <- cmp$fitted[[which]]
+  rows <- lapply(names(fits), function(m) {
+    r <- adc_metrics(diff(y), diff(fits[[m]]))
+    data.frame(fit = which, method = m, rmse = r$rmse,
+               rel_error = r$rel_error, ccc = r$ccc)
+  })
+  do.call(rbind, rows)
+}
+track <- rbind(tracking("selected"), tracking("matched"))
+track[-(1:2)] <- signif(track[-(1:2)], 3)
+track
+```
+
+## Fits (selected complexity)
+
+```{r plot-fit, fig.height = 10}
+adc_compare_plot(cmp, "fit", dates = actual_date) +
+  scale_x_date(date_breaks = "25 years", date_labels = "%Y")
+```
+
+## Residual autocorrelation (selected complexity)
+
+Bars are the autocorrelation of each method's residuals at lags 1 and up.
+Dashed lines are the approximate 95% band, `+/- 1.96 / sqrt(n)`.
+
+```{r plot-acf, fig.height = 10}
+adc_compare_plot(cmp, "acf")
+```
+
+## ADC rates and weights by term
+
+The rise rate is `1 / (sdlog * median_lag)`, in units of 1 / month (the grid
+step is one month), the same units as `decay_rate`. Each term is placed at the
+date nearest its `xmedian`.
+
+```{r rates, fig.height = 6}
+coefs <- cmp$adc$coefficients
+rise_rate <- 1 / (coefs$sdlog * coefs$median_lag)
+decay_rate <- coefs$decay_rate
+
+date_index <- vapply(
+  coefs$xmedian, function(m) which.min(abs(x - m)), integer(1)
+)
+
+panels <- c("Rise rate / decay rate", "Term weight (linear_scale)")
+df_rates <- data.frame(
+  date = rep(actual_date[date_index], 2),
+  value = c(rise_rate / decay_rate, coefs$linear_scale),
+  panel = factor(rep(panels, each = nrow(coefs)), levels = panels)
+)
+
+ggplot(df_rates, aes(x = date, y = value)) +
+  geom_line(color = "grey60", linetype = "dashed", linewidth = 0.4) +
+  geom_point(color = "#D55E00", size = 2) +
+  facet_wrap(~ panel, ncol = 1, scales = "free_y") +
+  scale_x_date(date_breaks = "25 years", date_labels = "%Y") +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(face = "bold", hjust = 0)
+  )
+```
+
+## Notes
+
+- All metrics are in-sample and measure fit to the observed series.
+- Comparison 1 reflects each method's own selection rule. Comparison 2 holds
+  complexity fixed. Differences between the two tables come from the
+  complexity each rule selects.
+- GAM vs. `scasm()` isolates the effect of the positivity constraint: same
+  basis, same `k`, same penalty. If the unconstrained fit already satisfies
+  the constraint, the two fits are expected to be nearly identical.
+- ADC's term count was set by the analyst, not selected by the fitting
+  procedure, and the `edf` does not account for that choice.
+- The smoothness measures describe the fitted curves only. A smoother curve is
+  not better in itself: it is preferable only if the structure it removes is
+  noise. Read the smoothness together with the error and the residual
+  autocorrelation.
+- Timings come from one machine and one session (see below), include each
+  method's selection step, and are single fits for ADC.
+
+## Computer used
+
+All computational experiments and speed benchmarks were conducted on a
+dedicated workstation equipped with an Apple M3 Pro processor (12 cores, 2.75
+GHz base clock) and 36 GB of system memory. The software environment ran on
+macOS 26.7.3.
+
+```{r session-info, eval = TRUE}
+sessionInfo()
+```
