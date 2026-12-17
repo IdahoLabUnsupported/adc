@@ -19,7 +19,8 @@ def _check_x(x) -> np.ndarray:
     x = np.asarray(x)
     if not np.issubdtype(x.dtype, np.number):
         raise ValueError("`x` must be numeric.")
-    return x.astype(float)
+    # At least one dimension, so a scalar `x` gives a length-1 array (a length-1 vector in R).
+    return np.atleast_1d(x.astype(float))
 
 
 def emg_basis(x, xmedian: float, sd: float, decay_rate: float) -> np.ndarray:

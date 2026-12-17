@@ -118,6 +118,8 @@ def adc_edf(x, pars, X, weights, bounds: ADCBounds, family, alpha, intercept, st
     n = x.size
     n_par = len(adc_par_names(family))
     pars = np.asarray(pars, dtype=float)
+    weights = np.asarray(weights, dtype=float)  # a list would make `weights != 0` a single bool
+    X = np.asarray(X, dtype=float)
     term_pars = pars.reshape(-1, n_par)
     lower = bounds.lower.reshape(-1, n_par)
     upper = bounds.upper.reshape(-1, n_par)
@@ -193,7 +195,7 @@ def adc(
     """
     _check_family(family)
     if jacobian not in ("kaufman", "numeric"):
-        raise ValueError('`jacobian` must be "kaufman" or "numeric".')
+        raise ValueError('`jacobian` should be one of "kaufman", "numeric".')
     check_flag(normalize, "normalize")
     check_scalar(maxiter, "maxiter")
     if float(maxiter) != round(float(maxiter)):

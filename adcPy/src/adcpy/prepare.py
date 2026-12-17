@@ -10,8 +10,8 @@ import warnings
 import numpy as np
 import pandas as pd
 from scipy.integrate import trapezoid
-from scipy.interpolate import make_smoothing_spline
-from scipy.optimize import least_squares
+from scipy.interpolate import BSpline
+from scipy.optimize import least_squares, minimize_scalar
 
 from .basis import adc_basis, emg_basis
 from .bounds import _check_family, adc_bounds, adc_par_names
@@ -57,6 +57,8 @@ def _as_scaling(scaling) -> ADCScaling:
     if isinstance(scaling, ADCScaling):
         return scaling
     inner = getattr(scaling, "normalization", None)  # an ADCFitResult
+    if inner is None:
+        inner = getattr(scaling, "scaling", None)  # the result of adc_normalize()
     if inner is None and isinstance(scaling, dict) and isinstance(scaling.get("scaling"), (ADCScaling, dict)):
         inner = scaling["scaling"]
     if inner is not None:
@@ -146,16 +148,74 @@ def findpeaks(x, minpeakdistance: int = 1, npeaks: int = 0, sortstr: bool = True
     return X
 
 
-def _smooth(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """GCV cubic smoothing spline evaluated at ``x``.
+def _nknots_smspl(n: int) -> int:
+    """Number of knots R's ``smooth.spline`` uses (``stats:::.nknots.smspl``)."""
+    if n < 50:
+        return n
+    a1, a2, a3, a4 = np.log2(50), np.log2(100), np.log2(140), np.log2(200)
+    if n < 200:
+        v = 2 ** (a1 + (a2 - a1) * (n - 50) / 150)
+    elif n < 800:
+        v = 2 ** (a2 + (a3 - a2) * (n - 200) / 600)
+    elif n < 3200:
+        v = 2 ** (a3 + (a4 - a3) * (n - 800) / 2400)
+    else:
+        v = 200 + (n - 3200) ** 0.2
+    return int(v)
 
-    Stand-in for ``stats::smooth.spline(x, y)$y``. R thins the knot set for n >= 50 and tunes
-    ``spar`` with its own optimizer, so values differ slightly from R; they are only used to
-    locate peaks for starting values.
+
+def _smooth(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Port of ``stats::smooth.spline(x, y)$y`` (cubic smoothing spline, GCV).
+
+    Mirrors R's algorithm rather than ``scipy.interpolate.make_smoothing_spline``: the knots are
+    thinned for ``n >= 50`` (``.nknots.smspl``), the spline is a penalized cubic B-spline, and the
+    smoothing parameter is ``lambda = r * 256**(3 * spar - 1)`` with ``spar`` restricted to [-1.5, 1.5].
+    SciPy's unrestricted GCV can return a curve with no usable peak (an almost straight line, or
+    oscillations at an edge) on irregular, strongly skewed or very unevenly spaced data, which then
+    breaks the starting values. Values still differ slightly from R (R's own optimizer and tolerances).
     """
-    if x.size < 5:  # make_smoothing_spline needs at least 5 points
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    n = x.size
+    if n < 5:
         return y.copy()
-    return np.asarray(make_smoothing_spline(x, y)(x), dtype=float)
+    xb = (x - x[0]) / (x[-1] - x[0])
+    n_knots = _nknots_smspl(n)
+    idx = np.floor(np.linspace(1, n, n_knots) + 1e-9).astype(int) - 1       # xbar[seq.int(1, nx, length.out = nknots)]
+    t = np.concatenate([np.full(3, xb[0]), xb[idx], np.full(3, xb[-1])])
+    k = n_knots + 2
+    X = BSpline.design_matrix(xb, t, 3).toarray()
+
+    # Penalty matrix of the integrated squared second derivative. Second derivatives of a cubic
+    # B-spline are piecewise linear, so 3-point Gauss-Legendre is exact on each knot interval.
+    gl_x, gl_w = np.polynomial.legendre.leggauss(3)
+    second = BSpline(t, np.eye(k), 3).derivative(2)
+    penalty = np.zeros((k, k))
+    for lo, hi in zip(t[3:-4], t[4:-3]):
+        if hi > lo:
+            pts = 0.5 * (hi - lo) * gl_x + 0.5 * (hi + lo)
+            d2 = second(pts)
+            penalty += (d2 * (0.5 * (hi - lo) * gl_w)[:, None]).T @ d2
+    penalty = (penalty + penalty.T) / 2
+
+    gram, xty = X.T @ X, X.T @ y
+    ratio = np.sum(np.diag(gram)[2 : k - 3]) / np.sum(np.diag(penalty)[2 : k - 3])   # R's `ratio`
+
+    def fit(spar):
+        m = gram + ratio * 256.0 ** (3 * spar - 1) * penalty
+        return X @ np.linalg.solve(m, xty), float(np.trace(np.linalg.solve(m, gram)))
+
+    def gcv(spar):
+        fitted, edf = fit(spar)
+        return (np.sum((y - fitted) ** 2) / n) / (1 - edf / n) ** 2
+
+    grid = np.linspace(-1.5, 1.5, 61)
+    scores = [gcv(s) for s in grid]
+    best = grid[int(np.argmin(scores))]
+    refined = minimize_scalar(gcv, bounds=(max(-1.5, best - 0.05), min(1.5, best + 0.05)),
+                              method="bounded", options={"xatol": 1e-4})
+    spar = refined.x if gcv(refined.x) <= min(scores) else best
+    return fit(spar)[0]
 
 
 def _expand_grid(*factors) -> np.ndarray:
@@ -196,7 +256,7 @@ def adc_start(
     if (
         np.asarray(leading_threshold).ndim != 0
         or not np.issubdtype(np.asarray(leading_threshold).dtype, np.number)
-        or not np.isfinite(float(leading_threshold))
+        or np.isnan(float(leading_threshold))  # infinity is allowed: it never adds a leading term
         or leading_threshold < 0
     ):
         raise ValueError("`leading_threshold` must be a single non-negative number.")

@@ -2,9 +2,7 @@
 
 Production-oriented Python implementation of the **Accumulation-Decay Curves (ADC)** framework, kept alongside the reference R implementation (the `adc` R package) in this repository.
 
-`adcPy` has two deliberately separated layers:
-
-1. **R-compatible univariate ADC core**: ports the current R `adc` architecture: two curve families (`adc`, `emg`), unit-area design matrices, non-negative ridge variable projection, bounded nonlinear optimization with data-driven bounds, automatic starting values, normalization, effective degrees of freedom, and fit metrics.
+`adcPy` is an **R-compatible univariate ADC core**: it ports the current R `adc` architecture: two curve families (`adc`, `emg`), unit-area design matrices, non-negative ridge variable projection, bounded nonlinear optimization with data-driven bounds, automatic starting values, normalization, effective degrees of freedom, fit metrics, and a comparison against other curve-fitting methods.
 
 ## Installation
 
@@ -14,13 +12,19 @@ The package uses a `src/` layout (`src/adcpy/`), so install it from the `adcPy` 
 cd adcPy
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[semiconductor,dev]"
+python -m pip install -e ".[dev]"
 ```
 
 Core-only installation (NumPy, SciPy, pandas, PyYAML):
 
 ```bash
 python -m pip install -e .
+```
+
+Plotting `adc_compare` results needs matplotlib, available as the `plot` extra (it is also included in `dev` and `all`):
+
+```bash
+python -m pip install -e ".[plot]"
 ```
 Check the install:
 
@@ -67,20 +71,27 @@ NormalCDF(x; xmedian, sd) * exp(-decay_rate * (x - xmedian))
 
 Fitting proceeds by variable projection: for each candidate set of nonlinear parameters the weights (and optional intercept) are profiled out with non-negative ridge regression (`alpha` is the ridge penalty), and the nonlinear parameters are optimized within data-driven bounds (`adc_bounds()`). By default `x` is rescaled to [0, 1] and `y` to unit area, and all results are reported in the original units.
 
-Main functions: `adc`, `adc_start`, `adc_bounds`, `adc_normalize`, `adc_unnormalize`, `adc_metrics`, `design_matrix`, `ridge`, `varpro`, `adc_basis`, `emg_basis`.
+Main functions: `adc`, `adc_start`, `adc_bounds`, `adc_normalize`, `adc_unnormalize`, `adc_metrics`, `adc_compare`, `adc_compare_plot`, `design_matrix`, `ridge`, `varpro`, `adc_basis`, `emg_basis`.
 
 ### ADC core
 
 Use `adcpy.adc_basis()` / `adcpy.emg_basis()` (formulas above).
 
-## Config-driven pipelines
+### Comparing ADC with other curve-fitting methods
 
-The CLI accepts YAML and selects a pipeline with the top-level `pipeline` field. A machine-readable JSON Schema is provided at `schema/adc-config.schema.json`.
+`adc_compare()` fits ADC and a smoothing spline, a GAM, a positivity-constrained GAM, and a Fourier regression to the same data, and reports the same metrics for each (`edf`, `rmse`, `rel_error`, `ccc`, `aic`, roughness, total-variation ratio, turning points, and fit time). It makes two comparisons: each method at its own selected complexity, and each method forced to the `edf` of the ADC fit. Passing `frontier_terms` repeats the matched comparison over several ADC term counts.
 
-```bash
-adc run --config examples/configs/univariate.yaml
-adc run --config examples/configs/semiconductor_oes.yaml
+```python
+from adcpy import adc, adc_compare, adc_compare_plot
+
+fit = adc(x, y, n_terms=2)
+cmp = adc_compare(x, y, adc_fit=fit, methods=["spline", "gam", "fft"])
+print(cmp)                                        # selected and matched tables
+cmp.matched                                       # DataFrame
+adc_compare_plot(cmp, "fit", which="matched")     # also "acf" and "frontier"
 ```
+
+The comparison methods are implemented in Python (`src/adcpy/compare.py`) because SciPy has no equivalent of R's `smooth.spline` or `mgcv`. The spline and Fourier methods follow the R definitions; the GAM mirrors `mgcv::gam(s(x, bs = "bs"), method = "REML")`. The `scasm` method is an approximation (non-negative penalized B-spline, GCV selection) and supports only the `"+"` constraint. Results are close to, but not identical with, R for the spline and GAM.
 
 ### Univariate configuration
 
@@ -123,6 +134,7 @@ adcPy/
 │   ├── prepare.py            # normalize/unnormalize, findpeaks, automatic starting values
 │   ├── fit.py                # adc(), Kaufman Jacobian, effective degrees of freedom
 │   ├── metrics.py            # fit metrics
+│   ├── compare.py            # adc_compare(), adc_compare_plot()
 │   ├── cli.py                # `adc run --config ...`
 ├── tests/
 ├── examples/
@@ -137,13 +149,7 @@ pytest
 make test
 ```
 
-The unit suite mirrors the R test files: input validation, basis curves, bounds, design matrices, ridge and variable projection, normalization and starting values, fitting (including the Jacobian and effective degrees of freedom), metrics, spectral normalization, component filtering/clustering, endpoint edge cases.
-
-## R/Python parity philosophy
-
-The R `adc` package remains the behavioral reference for the general univariate model. `adcPy` mirrors the same function families and objective structure while using SciPy equivalents. Exact floating-point coefficients can differ because the bounded nonlinear solver is not identical across languages (`minpack.lm::nls.lm` vs SciPy's trust-region solver) and the automatic starting values use a SciPy smoothing spline in place of `smooth.spline`. Tests therefore enforce formula/structure parity and numerical fit quality rather than bitwise equality. See [`R_PARITY.md`](R_PARITY.md).
-
-The semiconductor modules are additive; they do not alter the reference R API.
+The unit suite mirrors the R test files: input validation, basis curves, bounds, design matrices, ridge and variable projection, normalization and starting values, fitting (including the Jacobian and effective degrees of freedom), metrics, comparison methods, endpoint edge cases.
 
 ## Development
 

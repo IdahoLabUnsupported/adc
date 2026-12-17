@@ -8,11 +8,11 @@ import numpy as np
 
 FAMILIES = ("adc", "emg")
 
-
-def _check_family(family: str) -> str:
-    if family not in FAMILIES:
-        raise ValueError(f"`family` must be one of {FAMILIES}, got {family!r}.")
-    return family
+def _check_family(family):
+    if not isinstance(family, str):
+        raise ValueError("`family` must be a character string.")
+    if family not in ("adc", "emg"):
+        raise ValueError('`family` should be one of "adc", "emg".')
 
 
 def adc_par_names(family: str = "adc") -> Tuple[str, ...]:
