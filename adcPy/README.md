@@ -30,7 +30,6 @@ Check the install:
 
 ```bash
 python -c "import adcpy; print(adcpy.__version__)"
-adc --help
 ```
 
 If the install succeeds but `import adcpy` fails, `python -m pip show -f adcpy` should list `adcpy/*.py` files; if it lists only a `.dist-info` folder, the package directory is not at `src/adcpy/`.
@@ -93,33 +92,7 @@ adc_compare_plot(cmp, "fit", which="matched")     # also "acf" and "frontier"
 
 The comparison methods are implemented in Python (`src/adcpy/compare.py`) because SciPy has no equivalent of R's `smooth.spline` or `mgcv`. The spline and Fourier methods follow the R definitions; the GAM mirrors `mgcv::gam(s(x, bs = "bs"), method = "REML")`. The `scasm` method is an approximation (non-negative penalized B-spline, GCV selection) and supports only the `"+"` constraint. Results are close to, but not identical with, R for the spline and GAM.
 
-### Univariate configuration
-
-```yaml
-pipeline: univariate
-input:
-  path: data.csv
-  x_column: x
-  y_column: y
-model:
-  n_terms: 2               # or `start:` (see the schema)
-  family: adc              # adc | emg
-  normalize: true
-  minpeakdistance: 3
-  alpha: 0.01              # ridge penalty on the term weights
-  intercept: false
-  nonnegative: true
-  jacobian: kaufman        # kaufman | numeric
-  maxiter: 200
-  options: {}              # extra adc() arguments (peak_spacing, min_sdlog, max_sdlog, ...)
-output:
-  directory: output/univariate
-```
-
 Outputs are `fit.csv`, `coefficients.csv`, and `metrics.json` (metrics, `edf`, `sse`, `normalization`, and the starting values used). Information criteria use the fit's effective degrees of freedom. A user-supplied `start` is interpreted in normalized units when `normalize: true`, as in the R package.
-
-Configuration keys from the earlier GDC release (`basis`, `peak_estimates`, `peak_detection`, `ridge_lambda`, `initial_rate`, `bounds`, `seed`, and the univariate `preprocess` block) are no longer accepted by the schema.
-
 
 ## Architecture
 
@@ -135,7 +108,6 @@ adcPy/
 │   ├── fit.py                # adc(), Kaufman Jacobian, effective degrees of freedom
 │   ├── metrics.py            # fit metrics
 │   ├── compare.py            # adc_compare(), adc_compare_plot()
-│   ├── cli.py                # `adc run --config ...`
 ├── tests/
 ├── examples/
 └── pyproject.toml

@@ -33,14 +33,10 @@ The Python core mirrors the R functions one for one (`adc`, `adc_start`, `adc_bo
 
 Key additions for production use include:
 
-- installable Python package (`src/` layout) with an `adc` command-line interface;
-- config-driven univariate and spectral pipelines, with a JSON Schema for the configuration;
+- installable Python package (`src/` layout);
 - matrix and long-form spectral input support;
 - unit tests that mirror the R tests, plus an R-to-Python reference comparison, and CI;
-- Docker and Docker Compose setup;
 - examples and migration documentation.
-
-Start with [`adcPy/README.md`](adcPy/README.md). If you are coming from the earlier GDC release, see [`adcPy/MIGRATION.md`](adcPy/MIGRATION.md): the package, CLI, configuration keys and several defaults changed with the move from growth-decay to accumulation-decay curves.
 
 ## Verifying the two implementations agree
 
